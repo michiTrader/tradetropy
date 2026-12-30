@@ -569,7 +569,12 @@ def _process_bar(self, symbol: str, kline: np.ndarray, aggregate: bool = False):
     if self._suppress_on_data or not _strategy_ready(self):
         return
 
-    self.strategy.on_data()
+    # use_tool() is only legal while this flag is set, as in on_tick.
+    self.strategy._in_on_data = True
+    try:
+        self.strategy.on_data()
+    finally:
+        self.strategy._in_on_data = False
 
 
 # =============================================================================

@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import inspect
+from functools import partial
+
 import numpy as np
 
 from tradetropy.core.constants import TICK_COLS, OHLC_COLS, _TICK_COL, _OHLC_COL
@@ -536,10 +539,12 @@ class MultiBandProxy:
         # it causally from on_data() through the same handle add_indicator
         # returned. See __getattr__ below.
         self._query_indicator = None
+        self._query_source = None
+        self._closed_ts_arg: dict = {}
         for name in output_names:
             object.__setattr__(self, name, None)
 
-    def _set_query_provider(self, indicator) -> None:
+    def _set_query_provider(self, indicator, source=None) -> None:
         """
         Wire on-demand public-query delegation (e.g. Heatmap query API).
 
@@ -547,8 +552,26 @@ class MultiBandProxy:
         looked up on ``indicator`` (its query methods / scalar properties), so
         ``self.heat.liquidity_at(...)`` reaches the indicator while the band
         access (``self.heat.best_bid[-1]``) keeps working unchanged.
+
+        Queries addressed by ``closed_ts`` are capped at the last closed candle
+        of ``source``: a backtest precomputes the whole series, so a strategy
+        passing the ts of a candle still open would otherwise get an answer
+        that depends on how that candle ends.
         """
         object.__setattr__(self, "_query_indicator", indicator)
+        self._query_source = source if isinstance(source, OhlcProxy) else None
+
+    def _call_capped(self, func, pos, *args, **kwargs):
+        """Call a query method with its ``closed_ts`` capped (see above)."""
+        store = self._query_source._ohlc_store
+        cursor = self._query_source._cursor_ref.pos
+        if store is not None and cursor >= 0:
+            limit = store.last_closed_ts(cursor)
+            if "closed_ts" in kwargs:
+                kwargs["closed_ts"] = min(kwargs["closed_ts"], limit)
+            elif len(args) > pos:
+                args = (*args[:pos], min(args[pos], limit), *args[pos + 1:])
+        return func(*args, **kwargs)
 
     def __getattr__(self, name):
         """
@@ -563,9 +586,20 @@ class MultiBandProxy:
         prov = self.__dict__.get("_query_indicator")
         if prov is not None:
             try:
-                return getattr(prov, name)
+                attr = getattr(prov, name)
             except AttributeError:
-                pass
+                raise AttributeError(name) from None
+            if self.__dict__.get("_query_source") is None or not callable(attr):
+                return attr
+            pos = self._closed_ts_arg.get(name)
+            if pos is None:
+                try:
+                    params = list(inspect.signature(attr).parameters)
+                except (TypeError, ValueError):
+                    params = []
+                pos = params.index("closed_ts") if "closed_ts" in params else -1
+                self._closed_ts_arg[name] = pos
+            return attr if pos < 0 else partial(self._call_capped, attr, pos)
         raise AttributeError(name)
 
     def _set_node_provider(self, indicator, source) -> None:

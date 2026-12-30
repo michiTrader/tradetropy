@@ -4,6 +4,24 @@ All notable changes to Tradetropy will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [Unreleased]
+
+### Fixed
+
+- Live kline feeds: a candle coarser than the feed (for example M5 built from
+  M1) kept only the last feed bar's high, low and volume. It now folds every
+  feed bar, including those already elapsed when the engine starts.
+- Live kline feeds poll the finest subscribed interval, whatever the
+  subscription order.
+- Live kline polling recovers the final image of each closed bar, and bars
+  that opened and closed between two polls. `on_data()` is not called for them.
+- Backtest indicator queries that take `closed_ts` are capped at the last
+  closed candle, so a query can no longer reveal a candle still forming. The
+  cap does not apply to `PoolBacktestEngine` yet.
+- `SmcOrderBlock` queries returned no blocks in live once a candle was forming.
+  Its bands now update on candle close, like the other SMC blocks.
+- `use_tool()` raised `ConfigError` inside `on_data()` on a live kline feed.
+
 ## [0.3.4] - 2026-11-15
 
 ### Added

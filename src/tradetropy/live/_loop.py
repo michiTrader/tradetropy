@@ -11,6 +11,7 @@ import warnings
 import numpy as np
 
 from tradetropy.core.constants import _TICK_COL
+from tradetropy.live._builder import _feed_interval_ms
 from tradetropy.io.io import _append_ticks, _append_klines, _append_book, _append_mbo
 from tradetropy.models.strategy import StopEngine
 
@@ -190,9 +191,7 @@ def _loop_streaming(self, symbols: list):
         self._topup_ohlc_rings()
         self._resync_chart_sources()
     else:
-        interval = next(
-            (op.interval_ms for op in self.strategy._ohlc_proxies), 60_000
-        )
+        interval = _feed_interval_ms(self)
         channels = [KLINE]
         feed_kwargs = {"timeframe_ms": interval, "book_limit": book_limit}
 
@@ -300,20 +299,68 @@ def _loop_tick(self, simbolos: list):
         time.sleep(self._poll_interval)
 
 
+def _complete_closed_klines(self, symbol: str, interval_ms: int,
+                            prev_ts: int, new_ts: int) -> None:
+    """
+    Feed the final image of the bars that closed between two polls.
+
+    Polling only sees the forming bar, so whatever traded between the last poll
+    of a bar and its close would be missing from the closed candle, and a bar
+    that opened and closed between two polls would not exist at all. on_data()
+    stays silent for these: it runs right after, on the current bar.
+
+    Best effort: if the session cannot serve the history, the loop goes on with
+    the last image it had. Simulated sessions are skipped: their history is not
+    the record of the bars they streamed.
+
+    Args:
+        symbol: Trading symbol.
+        interval_ms: Feed interval.
+        prev_ts: Open ts of the last bar polled.
+        new_ts: Open ts of the bar that has just appeared.
+    """
+    if self._is_simulated:
+        return
+    limit = min((new_ts - prev_ts) // interval_ms, 1000) + 1
+    try:
+        bars = self.sesh._fetch_klines_history(symbol, interval_ms, limit=int(limit))
+    except Exception as e:
+        warnings.warn(
+            f"LiveEngine: could not complete closed candles ({symbol}): {e}"
+        )
+        return
+    if bars is None or len(bars) == 0:
+        return
+    suppressed = self._suppress_on_data
+    self._suppress_on_data = True
+    try:
+        for bar in bars:
+            if prev_ts <= int(bar[0]) < new_ts:
+                self.on_kline(symbol, bar)
+    finally:
+        self._suppress_on_data = suppressed
+
+
 def _loop_kline(self, symbols: list):
     """
     Main loop in kline mode.
 
     Repeatedly fetches last kline from session for each symbol and
-    processes it via on_kline(). Sleeps between cycles.
+    processes it via on_kline(). Sleeps between cycles. When a new bar shows
+    up, the bars before it are completed first (see _complete_closed_klines).
 
     Args:
         symbols: List of trading symbols to monitor.
     """
-    intervalos = {}
-    for op in self.strategy._ohlc_proxies:
-        if op.symbol not in intervalos:
-            intervalos[op.symbol] = op.interval_ms
+    intervalos = {
+        op.symbol: _feed_interval_ms(self, op.symbol)
+        for op in self.strategy._ohlc_proxies
+    }
+    last_ts = {}
+    for sym, rings in self._ohlc_rings.items():
+        for ring in rings:
+            if ring.interval_ms == intervalos.get(sym) and ring._ts_current_candle >= 0:
+                last_ts[sym] = ring._ts_current_candle
 
     while not self._stop_event.is_set():
         for sym in symbols:
@@ -324,6 +371,10 @@ def _loop_kline(self, symbols: list):
                 continue
             try:
                 kline = self.sesh._fetch_last_kline(sym, intervalo)
+                ts = int(kline[0])
+                if ts > last_ts.get(sym, ts):
+                    _complete_closed_klines(self, sym, intervalo, last_ts[sym], ts)
+                last_ts[sym] = max(ts, last_ts.get(sym, ts))
                 self.on_kline(sym, kline)
             except Exception as e:
                 import traceback

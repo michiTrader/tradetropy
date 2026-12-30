@@ -229,7 +229,6 @@ class SmcOrderBlock(_SmcBlockIndicator):
     """
 
     name = "smc_ob"
-    use_partial = True
 
     def __init__(self, anchor: str = "pivot_break", zone: str = "body",
                  swing: int = 2, break_on: str = "close",

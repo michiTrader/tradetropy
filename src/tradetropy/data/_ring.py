@@ -105,6 +105,10 @@ class LiveOhlcRing:
         "_n_closed",
         "_partial_candle",
         "_ts_current_candle",
+        "_sub_ts",
+        "_sub_high",
+        "_sub_low",
+        "_sub_volume",
         "col_index",
         "interval_ms",
     )
@@ -125,6 +129,7 @@ class LiveOhlcRing:
         self._n_closed = 0
         self._partial_candle = np.full(n_cols, np.nan, dtype=np.float64)
         self._ts_current_candle = -1
+        self._reset_sub_bars()
         self.col_index = col_index
         self.interval_ms = int(interval_ms)
 
@@ -143,6 +148,52 @@ class LiveOhlcRing:
         self._n_closed = 0
         self._partial_candle.fill(np.nan)
         self._ts_current_candle = -1
+        self._reset_sub_bars()
+
+    def _reset_sub_bars(self) -> None:
+        """
+        Forget the finer bars already folded into the forming candle.
+
+        ``_sub_ts`` is the open ts of the feed bar being snapshotted;
+        ``_sub_high/_sub_low/_sub_volume`` accumulate the feed bars of the same
+        bucket that came before it.
+        """
+        self._sub_ts = -1
+        self._sub_high = -np.inf
+        self._sub_low = np.inf
+        self._sub_volume = 0.0
+
+    def seed_sub_bars(self, bars: np.ndarray) -> None:
+        """
+        Tell the forming candle which finer feed bars it is already made of.
+
+        Used at warmup, when the candle is loaded from its own history (one row
+        that already covers several feed bars) and the live feed is finer.
+        Without it the first snapshot could not be told apart from what the
+        seeded row already contains, and its volume would be lost or doubled.
+
+        Args:
+            bars (np.ndarray): Feed bars [N x >=6] in chronological order. Rows
+                outside the forming candle are ignored; the last one inside it
+                is taken as the feed bar still being formed.
+        """
+        self._reset_sub_bars()
+        start = self._ts_current_candle
+        if start < 0 or len(bars) == 0:
+            return
+        inside = bars[(bars[:, 0] >= start)
+                      & (bars[:, 0] < start + self.interval_ms)]
+        if len(inside) == 0:
+            return
+        col = _OHLC_COL
+        last = inside[-1]
+        self._sub_ts = int(last[col["ts"]])
+        if self._sub_ts > start:
+            partial = self._partial_candle
+            self._sub_high = float(partial[col["high"]])
+            self._sub_low = float(partial[col["low"]])
+            self._sub_volume = max(
+                0.0, float(partial[col["volume"]] - last[col["volume"]]))
 
     def process_tick(self, timestamp_ms: int, price: float, volume: float):
         """
@@ -188,10 +239,14 @@ class LiveOhlcRing:
             ts (int): Candle timestamp in milliseconds.
             open_/high/low/close (float): Candle OHLC.
             volume (float): Candle volume.
-            aggregate (bool): False (default) -> snapshot semantics: the incoming
-                OHLC replaces the current bucket's values (correct for a live
-                forming candle whose high/low/close/volume are cumulative
-                snapshots). True -> merge semantics: high=max, low=min,
+            aggregate (bool): False (default) -> snapshot semantics: ``ts``
+                identifies the feed bar, and a repeated ``ts`` replaces the
+                previous image of that bar (a live forming candle whose
+                high/low/close/volume are cumulative). When the feed is finer
+                than the ring (1m bars into a 5m ring) each new ``ts`` inside
+                the bucket is folded on top of the feed bars before it, so the
+                coarse candle keeps the high/low/volume of all of them.
+                True -> merge semantics: high=max, low=min,
                 close=last, volume=sum within the bucket (correct when several
                 finer sub-candles are folded into one coarser bucket). For one
                 row per bucket both paths are identical.
@@ -208,6 +263,8 @@ class LiveOhlcRing:
             self._partial_candle[col["low"]] = low
             self._partial_candle[col["close"]] = close
             self._partial_candle[col["volume"]] = volume
+            self._reset_sub_bars()
+            self._sub_ts = int(ts)
         elif aggregate:
             if high > self._partial_candle[col["high"]]:
                 self._partial_candle[col["high"]] = high
@@ -216,11 +273,28 @@ class LiveOhlcRing:
             self._partial_candle[col["close"]] = close
             self._partial_candle[col["volume"]] += volume
         else:
-            # Snapshot: open stays, the rest is replaced by the latest image.
-            self._partial_candle[col["high"]] = high
-            self._partial_candle[col["low"]] = low
-            self._partial_candle[col["close"]] = close
-            self._partial_candle[col["volume"]] = volume
+            partial = self._partial_candle
+            if self._sub_ts < 0:
+                # Candle loaded from history without the finer bars behind it:
+                # everything it holds counts as already folded.
+                self._sub_high = float(partial[col["high"]])
+                self._sub_low = float(partial[col["low"]])
+                if ts != candle_ts:
+                    self._sub_volume = float(partial[col["volume"]])
+                self._sub_ts = int(ts)
+            elif ts < self._sub_ts:
+                return                    # stale image of an older feed bar
+            elif ts > self._sub_ts:
+                # The previous feed bar is final: fold it before this one.
+                self._sub_high = float(partial[col["high"]])
+                self._sub_low = float(partial[col["low"]])
+                self._sub_volume = float(partial[col["volume"]])
+                self._sub_ts = int(ts)
+            # Open stays; the current feed bar is replaced by its latest image.
+            partial[col["high"]] = max(self._sub_high, high)
+            partial[col["low"]] = min(self._sub_low, low)
+            partial[col["close"]] = close
+            partial[col["volume"]] = self._sub_volume + volume
 
     def load_kline(self, ts: int, open_: float, high: float, low: float, close: float, volume: float):
         """
