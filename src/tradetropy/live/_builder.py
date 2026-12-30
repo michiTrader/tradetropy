@@ -177,6 +177,37 @@ def _build_rings(self, historical_ticks: dict):
         self._ohlc_rings[symbol].append(ohlc_ring)
         op._connect_live(ohlc_ring)
 
+    # Kline feed: a ring coarser than the feed starts from its own history row,
+    # which already covers several feed bars. Tell it which ones.
+    if self._feed_type == "kline":
+        for symbol, rings in self._ohlc_rings.items():
+            feed_ms = _feed_interval_ms(self, symbol)
+            bars = historical_ticks.get((symbol, feed_ms))
+            if bars is None or len(bars) == 0:
+                continue
+            for ring in rings:
+                ring.seed_sub_bars(np.asarray(bars, dtype=np.float64))
+
+
+def _feed_interval_ms(self, symbol: "str | None" = None) -> int:
+    """
+    Interval of the bars that drive a kline feed: the finest one subscribed.
+
+    Coarser candles are built by folding the finer ones; the opposite is not
+    possible, so the subscription order must not matter.
+
+    Args:
+        symbol: Restrict to one symbol, or None for every subscription.
+
+    Returns:
+        int: Interval in ms (60_000 when nothing is subscribed).
+    """
+    return min(
+        (op.interval_ms for op in self.strategy._ohlc_proxies
+         if symbol is None or op.symbol == symbol),
+        default=60_000,
+    )
+
 
 
 def _warm(self, historical_ticks: dict):

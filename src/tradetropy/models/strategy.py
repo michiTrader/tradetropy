@@ -834,7 +834,7 @@ class Strategy:
                 proxy._set_node_provider(indicator, sources[0]._proxy)
             # On-demand public query API (e.g. Heatmap.liquidity_at / hottest).
             if getattr(indicator, "exposes_query_api", False):
-                proxy._set_query_provider(indicator)
+                proxy._set_query_provider(indicator, sources[0]._proxy)
                 # Opt-in: give the indicator the source proxy so its query
                 # methods can recompute causally from the current window
                 # (e.g. CandlePatterns.last_pattern / efficacy).

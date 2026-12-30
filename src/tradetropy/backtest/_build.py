@@ -387,6 +387,7 @@ class _StoreBuilderMixin:
                 interval_ms=interval,
                 symbol=symbol,
                 kline_mode=(feed_type == "kline"),
+                row_ts=arr[:, 0],
             )
 
         return ohlc_stores
